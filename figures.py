@@ -17,6 +17,7 @@ from omegaconf import DictConfig, OmegaConf
 matplotlib.use("Agg")  # Draw to files only, don't bother with a window
 import matplotlib.pyplot as plt
 import seaborn as sns
+from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 log = logging.getLogger(__name__)
@@ -150,22 +151,30 @@ def bar_colors(settings: list[str], key: str) -> list | None:
     base = sns.color_palette(n_colors=len(names))  # One colour per group from the current seaborn palette
     colors = []
     for setting, group in zip(settings, groups):
-        members = [other for other, other_group in zip(settings, groups) if other_group == group]
+        # dict.fromkeys drops repeats but keeps the order, so bars with the same setting (e.g. trained on different crops) get the same shade
+        members = list(dict.fromkeys(other for other, other_group in zip(settings, groups) if other_group == group))
         position = members.index(setting) / max(len(members) - 1, 1)  # 0 for the first setting in its group, 1 for the last
         hue, lightness, saturation = colorsys.rgb_to_hls(*base[names.index(group)])  # Split the colour into hue, lightness and saturation
         colors.append(colorsys.hls_to_rgb(hue, lightness - 0.10 * (1 - position), saturation))  # Only lightness changes - the first setting is 0.10 darker, the last is the plain colour
     return colors
 
-def plot_comparison(rows: dict, metric: str, color_by: str, title: str, out_path: Path) -> None:
+def plot_comparison(rows: dict, metric: str, color_by: str, title: str, out_path: Path, scored_on: str | None = None) -> None:
     """
-    Plots comparison figures for multirun summaries for direct comparison between models with different settings 
+    Plots comparison figures for multirun summaries for direct comparison between models with different settings
     :param rows:        The rows in the summary table to use for generating comparison figures
     :param metric:      The metric being considered for comparison
     :param color_by:    The setting key that decides bar colors (see bar_colors())
     :param title:       The title to be used for the figure
     :param out_path:    The path the figure should be saved to
+    :param scored_on:   The crop the rows were scored on - rows trained on another crop sit under their twin and get hatched bars
     :return:            None
     """
+
+    # Put runs with the same setting next to each other: the scored crop's own model first, then models trained on other crops
+    # Sorting a tuple compares the first item, then the second on ties: setting, then "not own crop" (False sorts before True), then crop name
+    if scored_on is not None:
+        order = sorted(rows, key=lambda name: (name.split("/", 1)[1], name.split("/", 1)[0] != scored_on, name.split("/", 1)[0]))
+        rows = {name: rows[name] for name in order}
 
     # Determine names for bars in comparison and shared elements
     train_crops, settings = zip(*(name.split("/", 1) for name in rows))
@@ -186,7 +195,24 @@ def plot_comparison(rows: dict, metric: str, color_by: str, title: str, out_path
     # Use horizontal bar chart since we have long names that won't fit on a vertical bar chart very well
     colors = bar_colors(list(settings), color_by)
     bars = ax.barh(names, means, xerr=stds, capsize=4, color=colors)
-    ax.bar_label(bars, labels=[f"{m:.3f} ± {s:.3f}" for m, s in zip(means, stds)], label_type="center", color="white")
+    value_labels = ax.bar_label(bars, labels=[f"{m:.3f} ± {s:.3f}" for m, s in zip(means, stds)], label_type="center", color="white")
+
+    # Hatch the bars of models trained on another crop, give their value labels a dark backing so they stay readable over the hatching
+    other_crops = sorted({crop for crop in train_crops if crop != scored_on})
+    if scored_on is not None and other_crops:
+        for bar, value_label, crop in zip(bars, value_labels, train_crops):
+            if crop != scored_on:
+                bar.set_hatch("//")
+                bar.set_edgecolor("white")
+                value_label.set_bbox({"facecolor": "black", "alpha": 0.45, "edgecolor": "none", "boxstyle": "round,pad=0.25"})
+
+        # Legend (outside the axes, top right) explaining solid vs hatched - grey so it doesn't suggest a model colour
+        handles = []
+        if scored_on in train_crops:
+            handles.append(Patch(facecolor="0.55", label=f"trained on {scored_on}"))
+        handles.append(Patch(facecolor="0.55", hatch="//", edgecolor="white", label=f"trained on {', '.join(other_crops)}"))
+        ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1))
+
     ax.invert_yaxis()
     ax.set(xlabel=f"{metric} (mean ± std across seeds)", title=with_shared(title, shared))
 
@@ -398,7 +424,8 @@ def main(cfg: DictConfig) -> None:
         else:
             for section, rows in summary["results"].items():
                 title = f"{section}: {cfg.metric} comparison"
-                plot_comparison(rows, cfg.metric, cfg.color_by, title, out_dir / f"comparison-{section}.png")
+                scored_on = section.rsplit("-", 1)[0]  # Section names are <crop>-<split>, and crop names can contain "-" (multicrop-large)
+                plot_comparison(rows, cfg.metric, cfg.color_by, title, out_dir / f"comparison-{section}.png", scored_on)
 
             # Get list of splits
             splits = sorted({res.rsplit("-", 1)[1] for res in summary["results"]})
