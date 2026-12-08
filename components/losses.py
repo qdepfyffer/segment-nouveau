@@ -89,10 +89,127 @@ class CEDiceLoss:
             raise ValueError("Loss requires at least one non-ignored pixel")
         return self.cross_entropy(logits, masks) + self.dice_weight * _dice_loss(logits, masks)
 
+def kl_loss(logits, masks, extras, min_temperature, max_temperature, bins, epsilon):
+    """Compare sunlit temperature histograms for each image, then average the KL losses.
+
+    Predicted histograms use sunlit probabilities; target histograms count sunlit pixels.
+    Both use the same fixed bins. Images without valid sunlit targets are skipped.
+    """
+    probabilities = logits.softmax(dim=1)[:, 1]
+    temperatures = extras["thermal"].squeeze(1)
+    losses = []
+    for probability, mask, temperature in zip(probabilities, masks, temperatures):
+        valid = (mask != IGNORE_INDEX) & torch.isfinite(temperature)
+        if not (valid & (mask == 1)).any():
+            continue
+        # Out-of-range temperatures go into the first or last bin.
+        width = (max_temperature - min_temperature) / bins
+        indices = ((temperature[valid] - min_temperature) / width).floor().long().clamp(0, bins - 1)
+        predicted = probability.new_zeros(bins).scatter_add(0, indices, probability[valid]) + epsilon
+        target = probability.new_zeros(bins).scatter_add(0, indices, (mask[valid] == 1).float()) + epsilon
+        predicted = predicted / predicted.sum()
+        target = target / target.sum()
+        losses.append(torch.nn.KLDivLoss(reduction="sum")(predicted.log(), target))
+    return torch.stack(losses).mean() if losses else logits.sum() * 0
+
+
+class CEKLLoss:
+    """Combine pixel-level cross-entropy with a weighted sunlit temperature KL loss.
+
+    Requires thermal data and uses CE alone when no valid sunlit targets are available.
+    """
+
+    def __init__(self, kl_weight: float, min_temperature, max_temperature, bins, epsilon) -> None:
+        self.cross_entropy = cross_entropy_loss()
+        self.kl_weight = kl_weight
+        self.min_temperature = min_temperature
+        self.max_temperature = max_temperature
+        self.bins = bins
+        self.epsilon = epsilon
+
+    def __call__(self, logits, masks, extras):
+        if (masks == IGNORE_INDEX).all():
+            raise ValueError("Loss requires at least one non-ignored pixel")
+        ce = self.cross_entropy(logits, masks)
+        if not (masks == 1).any():
+            return ce
+        return ce + self.kl_weight * kl_loss(
+            logits, masks, extras, self.min_temperature, self.max_temperature, self.bins, self.epsilon)
+
+
+def sinkhorn_loss(logits, masks, extras, p, blur, max_samples, epsilon, eval_seed, training=None):
+    """Compare sunlit temperature samples for each image, then average the Sinkhorn losses.
+
+    Predicted samples use sunlit probability weights; target sunlit pixels have equal weights.
+    Sampling is random in training and repeatable per image in evaluation.
+    Images without valid sunlit targets are skipped.
+    """
+    from geomloss import SamplesLoss
+
+    # Validation/test run under no_grad; callers may also specify the mode.
+    if training is None:
+        training = torch.is_grad_enabled()
+
+    probabilities = logits.softmax(dim=1)[:, 1]
+    temperatures = extras["thermal"].squeeze(1)
+    loss = SamplesLoss(loss="sinkhorn", p=p, blur=blur, backend="tensorized")
+    losses = []
+    for probability, mask, temperature in zip(probabilities, masks, temperatures):
+        generator = None
+        if not training:
+            generator = torch.Generator(device=logits.device).manual_seed(eval_seed)
+        valid = (mask != IGNORE_INDEX) & torch.isfinite(temperature)
+        target_temperatures = temperature[valid & (mask == 1)]
+        if target_temperatures.numel() == 0:
+            continue
+        values = temperature[valid]
+        weights = probability[valid]
+        # Limit pairwise memory use; sample raw temperatures.
+        if values.numel() > max_samples:
+            indices = torch.randperm(values.numel(), device=values.device, generator=generator)[:max_samples]
+            values, weights = values[indices], weights[indices]
+        if target_temperatures.numel() > max_samples:
+            indices = torch.randperm(target_temperatures.numel(), device=values.device, generator=generator)[:max_samples]
+            target_temperatures = target_temperatures[indices]
+        weights = weights.clamp_min(epsilon)
+        weights = weights / weights.sum()
+        target_weights = torch.ones_like(target_temperatures) / target_temperatures.numel()
+        losses.append(loss(weights, values[:, None], target_weights, target_temperatures[:, None]))
+    return torch.stack(losses).mean() if losses else logits.sum() * 0
+
+
+class CESinkhornLoss:
+    """Combine pixel-level cross-entropy with a weighted sunlit temperature Sinkhorn loss.
+
+    Requires thermal data and uses CE alone when no valid sunlit targets are available.
+    """
+
+    def __init__(self, sinkhorn_weight: float, p, blur, max_samples, epsilon, eval_seed) -> None:
+        self.cross_entropy = cross_entropy_loss()
+        self.sinkhorn_weight = sinkhorn_weight
+        self.p = p
+        self.blur = blur
+        self.max_samples = max_samples
+        self.epsilon = epsilon
+        self.eval_seed = eval_seed
+
+    def __call__(self, logits, masks, extras):
+        if (masks == IGNORE_INDEX).all():
+            raise ValueError("Loss requires at least one non-ignored pixel")
+        ce = self.cross_entropy(logits, masks)
+        if not (masks == 1).any():
+            return ce
+        return ce + self.sinkhorn_weight * sinkhorn_loss(
+            logits, masks, extras, self.p, self.blur, self.max_samples,
+            epsilon=self.epsilon, eval_seed=self.eval_seed)
+
+
 # Registry for loss functions - if you add a loss function, it needs an entry here - <name>: loss_fn, where <name> is the corresponding name in the Hydra config for the loss function.
 LOSSES = {
     "ce": CELoss,
     "ce_dice": CEDiceLoss,
+    "ce_kl": CEKLLoss,
+    "ce_sinkhorn": CESinkhornLoss,
 }
 
 def build_loss(loss_cfg):
